@@ -4,11 +4,14 @@ from dummynet.run_info import RunInfo
 from dummynet import (
     DummyNet,
     HostShell,
+    NamespaceScoped,
     ProcessMonitor,
 )
 
 import logging
 import signal
+import subprocess
+import sys
 import threading
 import time
 import os
@@ -386,6 +389,137 @@ def test_try_finally_netns_cleanup(net: DummyNet):
     finally:
         net.cleanup()
         assert net.netns_list() == []
+
+
+class SimulatedCrash(Exception):
+    """Stands in for an unexpected error in the code using dummynet"""
+
+
+def _create_interfaces(net: DummyNet):
+    """Create a bridge and a veth pair with one end inside a namespace"""
+    ns = net.netns_add("ns")
+    veth0, veth1 = net.link_veth_add("veth0", "veth1")
+    br0 = net.bridge_add("br0")
+    net.bridge_set(br0, interface=veth0)
+    net.link_set(namespace=ns, interface=veth1)
+    ns.addr_add(ip="10.0.0.1/24", interface=veth1)
+    ns.up(veth1)
+
+    # Make sure there is something to clean up
+    assert net.netns_list() == [ns.namespace]
+    assert net.link_list() == [br0, veth0]
+    assert ns.link_list() == [veth1]
+
+
+def test_contextmanager_crash_interface_cleanup(net: DummyNet):
+    # The original exception must not be swallowed or replaced by the cleanup
+    with pytest.raises(SimulatedCrash):
+        with net:
+            _create_interfaces(net)
+            raise SimulatedCrash()
+
+    assert net.link_list() == []
+    assert net.netns_list() == []
+
+
+def test_try_finally_crash_interface_cleanup(net: DummyNet):
+    with pytest.raises(SimulatedCrash):
+        try:
+            _create_interfaces(net)
+            raise SimulatedCrash()
+        finally:
+            net.cleanup()
+
+    assert net.link_list() == []
+    assert net.netns_list() == []
+
+
+def test_failed_command_interface_cleanup(net: DummyNet):
+    # Here the error comes from dummynet itself, halfway through the setup
+    with pytest.raises(errors.RunInfoError):
+        with net:
+            _create_interfaces(net)
+            net.link_veth_add("veth0", "veth2")
+
+    assert net.link_list() == []
+    assert net.netns_list() == []
+
+
+INTERRUPTED_SCRIPT = """
+import logging
+import os
+import signal
+import sys
+import time
+
+import dummynet
+from dummynet.process_monitor import update_sudo_password
+
+# SIGINT is ignored if the tests were started as a background job
+signal.signal(signal.SIGINT, signal.default_int_handler)
+
+# Does not prompt, conftest.py has already stored the password if we need one
+update_sudo_password()
+
+log = logging.getLogger("dummynet")
+shell = dummynet.HostShell(
+    log=log,
+    sudo=os.getuid() != 0,
+    process_monitor=dummynet.ProcessMonitor(log=log),
+)
+net = dummynet.DummyNet(shell=shell)
+
+
+def run():
+    ns = net.netns_add("ns")
+    net.link_veth_add("veth0", "veth1")
+    net.link_set(namespace=ns, interface="veth1")
+    net.bridge_add("br0")
+    print("ready", flush=True)
+    time.sleep(60)
+
+
+if sys.argv[1] == "with":
+    with net:
+        run()
+else:
+    try:
+        run()
+    finally:
+        net.cleanup()
+"""
+
+
+@pytest.mark.parametrize("block", ["with", "finally"])
+def test_interrupted_process_interface_cleanup(shell: HostShell, block: str):
+    """Pressing Ctrl+C should not leave any interfaces behind"""
+    process = subprocess.Popen(
+        [sys.executable, "-c", INTERRUPTED_SCRIPT, block],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    try:
+        ready = process.stdout.readline()
+        assert ready == "ready\n", process.communicate(timeout=30)[1]
+
+        # Names are scoped by process ID, so look for those of the other process
+        net = DummyNet(
+            shell=shell, namespace=NamespaceScoped(name="1", uid=process.pid)
+        )
+        assert [link.name for link in net.link_list()] == ["br0", "veth0"]
+        assert [netns.name for netns in net.netns_list()] == ["ns"]
+
+        process.send_signal(signal.SIGINT)
+        _, stderr = process.communicate(timeout=30)
+    finally:
+        process.kill()
+        process.wait()
+
+    assert process.returncode == -signal.SIGINT, stderr
+    assert net.link_list() == []
+    assert net.netns_list() == []
 
 
 def test_all_daemons(process_monitor: ProcessMonitor, shell: HostShell):
