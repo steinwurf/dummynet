@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -716,7 +717,7 @@ class DummyNet:
 
         for line in result.stdout.splitlines():
             try:
-                cgroup = CGroupScoped.from_scoped(line)
+                cgroup = CGroupScoped.from_scoped(os.path.basename(line))
                 if cgroup.uid == self.namespace.uid:
                     cgroups.append(cgroup)
             except ValueError:

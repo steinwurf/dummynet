@@ -8,6 +8,21 @@ import logging
 import pytest
 import os
 import psutil
+from unittest.mock import Mock
+
+
+def test_cgroup_list_filters_paths_by_namespace():
+    shell = Mock(spec=HostShell)
+    net = DummyNet(shell=shell)
+    own = CGroupScoped("demo", uid=net.namespace.uid)
+    other = CGroupScoped("demo", uid=1 if own.uid != 1 else 2)
+    shell.run.return_value.stdout = (
+        f"/sys/fs/cgroup/{own.scoped}\n"
+        "/sys/fs/cgroup/system.slice\n"
+        f"/sys/fs/cgroup/{other.scoped}\n"
+    )
+
+    assert net.cgroup_list() == [own]
 
 
 def test_cgroup_init_and_delete(log: logging.Logger, shell: HostShell, net: DummyNet):
